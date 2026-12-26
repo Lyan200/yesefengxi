@@ -1,5 +1,5 @@
 /* 夜色缝隙 PWA service worker: offline shell */
-const CACHE = 'yesefengxi-v1';
+const CACHE = 'yesefengxi-v2';
 const ASSETS = [
   './',
   './index.html',

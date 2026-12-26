@@ -54,6 +54,11 @@ var SAFE_TOP = 0;                  /* 画面要让出的顶部高度（CSS px）
 var CAPSULE = null;                /* 胶囊矩形（宿主 CSS px），没有就是 null */
 var VIEW_Y = 0;                    /* 顶部让出多少（逻辑 px） */
 var VIEW_B = 0;                    /* 底部还剩多少（逻辑 px），涂底色时一起盖掉 */
+/* 1.9.12.2（QA D02/D09）：两种「不是手机竖屏」的屏幕。
+   ROTATE：手机横过来（高 < 470 且宽 > 高）。整屏只提示转回竖屏，不接游戏操作——
+           以前横屏时五个 HUD 键会被顶到 y=-16、返回和留灯还压在一起，键根本点不到。
+   WIDE_SCREEN：桌面宽屏（游戏只占中间一列、两侧大片空底），封面上给一句提示。 */
+var ROTATE = false, WIDE_SCREEN = false;
 function readSafe(){
   SAFE_TOP = 0; CAPSULE = null;
   try{
@@ -73,6 +78,8 @@ function fit(){
   var availH = Math.max(200, sh - SAFE_TOP);
   var s = Math.min(sw / W, availH / H);
   VIEW_S = s;
+  ROTATE = sw > sh && sh < 470;          /* 手机横屏：留出转屏提示，不排紧凑键位 */
+  WIDE_SCREEN = VIEW_S > 1.0 && (window.innerWidth - W * s) > 240;
   COMPACT = s < 0.86;              /* 375×667=0.790、360×640=0.758 进紧凑；390×844=1 不进 */
   if(typeof applyCompact === 'function') applyCompact();
   /* 1.8.7 P3：按高等比缩放后两侧剩下的那条不再留黑边。
@@ -133,16 +140,32 @@ function F(font){
    1.9.1 P1：原来写死「lines.length < maxLines - 1 才断」，也就是最多断一次，
    剩下的全塞进最后一行——L79 在 320 档冲出卡片 101.5 设计 px 就是这么来的。
    现在需要几行断几行，末行不再接收残余；maxLines 只为老调用点兼容保留，不再截断。 */
-function wrapText(text, maxW){
+/* 1.9.12.2（QA D07）：320 宽开场卡以前会把「。」单独甩到下一行，或者末行只剩一两个字。
+   两条规则：① 收尾标点不落行首，宁可让它挂在上一行末尾；② 先按满宽断，再二分收窄到
+   同样的行数，让各行长度均匀——末行不再剩一个孤字（宽度只会更小，不会溢出卡片）。 */
+var WRAP_NO_HEAD = '。，、；：？！）」』】…—·,.;:?!)]}%';
+function wrapRaw(text, maxW){
   var lines = [], cur = '';
   for(var i = 0; i < text.length; i++){
-    var next = cur + text[i];
-    if(cur && ctx.measureText(next).width > maxW){
-      lines.push(cur); cur = text[i];
+    var ch = text[i];
+    var next = cur + ch;
+    if(cur && ctx.measureText(next).width > maxW && WRAP_NO_HEAD.indexOf(ch) < 0){
+      lines.push(cur); cur = ch;
     } else cur = next;
   }
   if(cur) lines.push(cur);
   return lines;
+}
+function wrapText(text, maxW){
+  var base = wrapRaw(text, maxW);
+  if(base.length < 2) return base;
+  var target = base.length, lo = 1, hi = maxW;
+  for(var k = 0; k < 18; k++){
+    var mid = (lo + hi) / 2;
+    if(wrapRaw(text, mid).length <= target) hi = mid; else lo = mid;
+  }
+  var out = wrapRaw(text, hi);
+  return out.length <= target ? out : base;
 }
 
 /* ---------- 配色（原创） ---------- */
@@ -1615,7 +1638,7 @@ var susp = 0;
 var vigil = 1;         /* 本关警觉速度倍率，越高涨条越快 */
 
 /* ---------- 统计（本地，只给引擎内的判定用；1.9.2 起不采集、不上报任何事件） ---------- */
-var VER = '1.9.12.1';
+var VER = '1.9.12.2';   /* 2026-12-26 QA 试玩 P1/P2/P3 修复 */
 var stat = { lvl: -1, t0: 0, deaths: 0 };
 function levelEnter(idx){
   if(stat.lvl !== idx){
@@ -1695,6 +1718,9 @@ var exitPad = { x:0, y:0, r:19 };
 var levelIdx = 0;
 var toastT = 0;
 var toastText = '';
+/* 1.9.12.2：关内的一次性小提示（留灯点亮 / 灯芯不足），不占开场卡的槽位 */
+var msgText = '', msgT = 0;
+function showMsg(t){ msgText = t; msgT = 1.9; }
 
 var best = 0;
 best = parseInt(saveGet('escape_progress') || '0', 10) || 0;
@@ -2044,36 +2070,95 @@ function helpKind(){
   return null;
 }
 
-/* 留灯灯位：起点到出口直线中点，就近找一格站得住的地方 */
+/* 留灯灯位：起点到出口直线的中点附近，找一格「所有守卫都够不着」的地方站定。
+   1.9.12.2（QA D11）：原来只取中点就近站得住就行——第 12 关那个中点离巡逻线只有 15px，
+   花 4 灯芯复活、2.6 秒保护一过立刻又被抓，玩家看到的就是「停在被发现了」。
+   现在按「到每条巡逻线/转灯位的最短距离 − 守卫射程」打分，场地里全扫一遍，
+   取安全点里离中点最近的那个；一个安全点都没有就退回出生点（出生安全闸已保证 6.5 秒）。 */
 function lampSpot(){
-  var s = LEVELS[levelIdx].start, e = exitPad;
+  var L = LEVELS[levelIdx], s = L.start, e = exitPad;
   var mx = (s.x + e.x) / 2, my = (s.y + e.y) / 2;
+  var MARGIN = 24;                    /* 站在射程外还要再留 24px，别贴着边缘赌相位 */
+
   function free(x, y){
-    if(x < FIELD.x + 12 || x > FIELD.x + FIELD.w - 12) return false;
-    if(y < FIELD.y + 12 || y > FIELD.y + FIELD.h - 12) return false;
+    if(x < FIELD.x + 14 || x > FIELD.x + FIELD.w - 14) return false;
+    if(y < FIELD.y + 14 || y > FIELD.y + FIELD.h - 14) return false;
     for(var i = 0; i < walls.length; i++){
       var w = walls[i];
       var cx = clamp(x, w.x, w.x + w.w), cy = clamp(y, w.y, w.y + w.h);
-      if((x - cx) * (x - cx) + (y - cy) * (y - cy) < 144) return false;
+      if((x - cx) * (x - cx) + (y - cy) * (y - cy) < 196) return false;
     }
+    if(e && dist2(x, y, e.x, e.y) < (e.r + 30) * (e.r + 30)) return false;   /* 别落在出口上 */
     return true;
   }
-  if(free(mx, my)) return { x: mx, y: my };
-  for(var r = 12; r <= 180; r += 12)
-    for(var a = 0; a < 16; a++){
-      var x = mx + Math.cos(a / 16 * Math.PI * 2) * r;
-      var y = my + Math.sin(a / 16 * Math.PI * 2) * r;
-      if(free(x, y)) return { x: x, y: y };
+  function segDist(px, py, ax, ay, bx, by){
+    var dx = bx - ax, dy = by - ay, l2 = dx * dx + dy * dy;
+    var t = l2 > 0 ? ((px - ax) * dx + (py - ay) * dy) / l2 : 0;
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    var qx = ax + dx * t, qy = ay + dy * t;
+    return Math.sqrt((px - qx) * (px - qx) + (py - qy) * (py - qy));
+  }
+  /* 威胁值：守卫走到巡逻线上任何一点时，最多能「多近地看见」这一点。
+     沿每条巡逻线按 28px 采样，落在射程内且视线没被墙挡住的才算数：
+       · 用建关后的 guards 而不是 LEVELS 原始数据——range 已乘过本关难度系数 D.r
+         （第 12 关 132 → 实到 176，读原值会把灯位选进射程里）；
+       · 必须过 losBlocked——隔着墙的「射程内」看不见，安全点常常就藏在这种墙背后，
+         只看距离会在第 20/24/29/30 关判成「全图都没安全点」。 */
+  function threatAt(x, y){
+    var worst = 0;
+    for(var i = 0; i < guards.length; i++){
+      var g = guards[i], r = (g.range || 150) * 1.06, pts;
+      if(g.at || !g.path || g.path.length < 2){
+        pts = [{ x: g.x, y: g.y }];
+      } else {
+        pts = [];
+        for(var j = 0; j < g.path.length; j++){
+          var a = g.path[j], b = g.path[(j + 1) % g.path.length];
+          var len = Math.sqrt(dist2(a.x, a.y, b.x, b.y));
+          var n = Math.max(1, Math.round(len / 28));
+          for(var k = 0; k < n; k++)
+            pts.push({ x: a.x + (b.x - a.x) * k / n, y: a.y + (b.y - a.y) * k / n });
+        }
+      }
+      for(var q = 0; q < pts.length; q++){
+        var d = Math.sqrt(dist2(x, y, pts[q].x, pts[q].y));
+        if(d >= r) continue;
+        if(losBlocked(pts[q].x, pts[q].y, x, y)) continue;
+        if(r - d > worst) worst = r - d;
+      }
     }
-  return { x: s.x, y: s.y };
+    return worst;          /* 0 = 守卫走到哪儿都看不见这一点 */
+  }
+
+  var bestPt = null, bestD = 1e9, fallPt = null, fallT = 1e9;
+  for(var gy = FIELD.y + 14; gy <= FIELD.y + FIELD.h - 14; gy += 16)
+    for(var gx = FIELD.x + 14; gx <= FIELD.x + FIELD.w - 14; gx += 16){
+      if(!free(gx, gy)) continue;
+      var t = threatAt(gx, gy);
+      if(t <= 1e-6){                       /* 完全安全的点里，取离中点最近的 */
+        var d = dist2(gx, gy, mx, my);
+        if(d < bestD){ bestD = d; bestPt = { x: gx, y: gy }; }
+      } else if(t < fallT){                /* 全图都被照着时，留一个「最不危险」的保底 */
+        fallT = t; fallPt = { x: gx, y: gy };
+      }
+    }
+  if(bestPt) return bestPt;
+  /* 一个绝对安全点都没有：退回出生点，出生安全闸已经保证 6.5 秒不挨照 */
+  if(fallT > 60 || !fallPt) return { x: s.x, y: s.y };
+  return fallPt;
 }
 
 /* 回灯位并给保护（买来的留灯、第 30 关免费留灯共用） */
 function doLampRespawn(){
   if(lamp){ player.x = lamp.x; player.y = lamp.y; }
+  /* 回灯位的同时掐掉所有追击：不然守卫顺着刚才的脚印追过来，保护一过又被抓 */
+  for(var i = 0; i < guards.length; i++){
+    guards[i].chase = 0; guards[i].trail = []; guards[i].seenNow = false;
+  }
   susp = 0; lastDetect = T; blindT = ECO.reviveProtect;
   state = 'play'; stateT = 0; hbT = 0; sirenT = 0; stepAcc = 0;
   releaseInput();
+  showMsg('留灯点亮 · ' + Math.round(ECO.reviveProtect) + ' 秒不被发现');
   tone('ui_start', 520, 780, 0.12, 'sine', 0.24);
 }
 
@@ -2133,15 +2218,22 @@ function invStep(g, dt){
   }
 }
 
+/* 1.9.12.2（QA D04/D05）：灯芯不够要说话，别静默无反应；预演亮满一个巡逻周期（10 秒），
+   原来只亮 3 秒，花 2 灯芯买到的路线还没看清就没了。 */
+var PREVIEW_SECS = 10;
 function buyPreview(){
-  if(wicks < ECO.price.preview || ecoPreviewBought) return;
-  addWick(-ECO.price.preview); ecoPreviewBought = true; previewT = 3;
+  if(ecoPreviewBought) return;
+  if(wicks < ECO.price.preview){ showMsg('灯芯不足 · 预演要 ' + ECO.price.preview); tone('ui_home', 400, 300, 0.10, 'sine', 0.18); return; }
+  addWick(-ECO.price.preview); ecoPreviewBought = true; previewT = PREVIEW_SECS;
+  showMsg('预演 · 守卫路线亮 ' + PREVIEW_SECS + ' 秒');
   tone('eco_preview', 700, 980, 0.10, 'sine', 0.26);
 }
 function buyLamp(){
-  if(wicks < ECO.price.savepoint || ecoLampBought) return;
+  if(ecoLampBought) return;
+  if(wicks < ECO.price.savepoint){ showMsg('灯芯不足 · 留灯要 ' + ECO.price.savepoint); tone('ui_home', 400, 300, 0.10, 'sine', 0.18); return; }
   addWick(-ECO.price.savepoint); ecoLampBought = true;
   lamp = lampSpot(); lampUsed = false;
+  showMsg('留灯已点亮 · 被抓后从这里继续');
   tone('eco_lamp', 560, 700, 0.12, 'sine', 0.26);
 }
 
@@ -2424,6 +2516,7 @@ function buildLevel(idx){
   blindT = 0;
   guardMul = 1;
   previewT = 0; lamp = null; lampUsed = false; restartArm = 0; ecoWinT = 0; ecoTap = null;
+  msgT = 0;
   rock = L.rock ? { x:L.rock.x, y:L.rock.y } : null; rockHeld = false; rockCast = 0; rockHit = null;
   ecoPreviewBought = false; ecoLampBought = false;
   AD.reset();            /* 限次按「关」算，重开就还给你 */
@@ -2566,6 +2659,9 @@ var DAILY = {
   on: false,           /* 正在每日挑战局内 */
   lv: 0, seed: 0,
   t0: 0,
+  /* 1.9.12.2（QA D03）：成绩只累计「真正能走」的时间。以前用 T - t0，
+     T 在开场卡最后 1.8 秒就开始走，卡还盖在屏幕上，右上角已经在跳 1.4s 了。 */
+  el: 0,
   result: null,        /* { ok, t, record }：本次进程内的结算行，不存档 */
   dayKey: function(){
     var d = new Date(), m = d.getMonth() + 1, dd = d.getDate();
@@ -2617,6 +2713,7 @@ var DAILY = {
     toastText = '今夜的灯 · 同一张图，只比用时';
     toastT = 3.8;
     this.t0 = T;
+    this.el = 0;
     this.result = null;
     state = 'play'; stateT = 0;
     anStart(0);
@@ -2626,7 +2723,7 @@ var DAILY = {
   },
   finish: function(){
     this.on = false;
-    var t = Math.max(0, T - this.t0);
+    var t = Math.max(0, this.el);
     var rec = !this.data.best || t < this.data.best;
     if(rec) this.data.best = +t.toFixed(2);
     this.save();
@@ -2638,7 +2735,7 @@ var DAILY = {
   },
   fail: function(){
     this.on = false;
-    var t = Math.max(0, T - this.t0);
+    var t = Math.max(0, this.el);
     this.result = { ok: false, t: +t.toFixed(2), record: false };
     if(typeof this.prevLvl === 'number') levelIdx = this.prevLvl;
     state = 'daily'; stateT = 0;
@@ -2681,6 +2778,9 @@ var BTN_MAIN    = { x:95, y:566, w:200, h:52 };
 var BTN_ZERO    = { x:95, y:672, w:200, h:44 };   /* 封面「从第 1 关重来」，只在有存档时出现 */
                                                   /* 1.9.12.1：652→672。原 652 与广告键 620–664 重叠 12px，点返回上半段会误触广告 */
 var BTN_DL_ENTRY = { x:21, y:36, w:152, h:44 };   /* 1.9.12：封面左上「今夜的灯」入口 */
+/* 1.9.12.2（QA D10）：封面「从第 1 关重来」独立成一个键，画和命中都用这个矩形。
+   以前它借用 BTN_ZERO 的热区、却只画一行字，看着不像能点。 */
+var BTN_COVER_ZERO = { x:95, y:668, w:200, h:44 };
 
 /* 1.8.0 P2-2：紧凑屏（375×667 及以下）键位重排。
    每个键 56 逻辑 × 0.790 = 44.2 CSS px，满足 44×44 的触控下限；
@@ -2727,6 +2827,7 @@ function applyCompact(){
     set(BTN_MAIN,    { x:95, y:556, w:200, h:t });
     set(BTN_AD_SOLO, { x:95, y:556 + t + 8, w:200, h:t });
     set(BTN_ZERO,    { x:95, y:556 + 2 * (t + 8), w:200, h:t });
+    set(BTN_COVER_ZERO, { x:95, y:660, w:200, h:t });   /* 1.9.12.2：封面「从第 1 关重来」 */
   } else if(T44 > 44){
     /* 1.8.7 P1：0.86 ≤ s < 1（375×812 / 360×800 这一片）。版式沿用正常屏，
        只把键按 44 CSS 反算放大：HUD 行仍从 x=21 起，左→右仍是「返回/静音/重开」。 */
@@ -2742,6 +2843,7 @@ function applyCompact(){
     set(BTN_MAIN,    { x:95, y:566, w:200, h:52 });
     set(BTN_AD_SOLO, { x:95, y:620, w:200, h:t2 });
     set(BTN_ZERO,    { x:95, y:620 + t2 + 8, w:200, h:t2 });   /* 1.9.12.1：紧随广告键 8px，原 652 与广告键重叠 */
+    set(BTN_COVER_ZERO, { x:95, y:666, w:200, h:t2 });   /* 1.9.12.2：封面「从第 1 关重来」 */
   } else {
     set(BTN_RESTART, NORMAL_BTN.restart);
     set(BTN_HOME,    NORMAL_BTN.home);
@@ -2749,6 +2851,7 @@ function applyCompact(){
     set(BTN_MAIN,    NORMAL_BTN.main);
     set(BTN_AD_SOLO, { x:95, y:620, w:200, h:44 });
     set(BTN_ZERO,    NORMAL_BTN.zero);
+    set(BTN_COVER_ZERO, { x:95, y:668, w:200, h:44 });
     set(BTN_ECO_PREVIEW, { x:21,  y:36, w:92, h:44 });
     set(BTN_ECO_LAMP,    { x:121, y:36, w:92, h:44 });
     set(BTN_DL_ENTRY,    { x:21,  y:36, w:152, h:44 });
@@ -2847,6 +2950,7 @@ function ptrDown(e){
   var p = toLocal(e);
   e.preventDefault();
 
+  if(ROTATE) return;    /* 1.9.12.2：横屏提示态，整屏不吃手势 */
   if(AD.busy) return;   /* 广告播放中，整屏不吃手势 */
 
   /* Q1（1.6.0）：已经有手指在操控时，后来的任何手指一律不参与 UI 判定，
@@ -2893,7 +2997,7 @@ function ptrDown(e){
       tone('ui_start', 520, 780, 0.12, 'sine', 0.20);
       return;
     }
-    if(startLvl > 0 && inRect(p, BTN_ZERO)){
+    if(startLvl > 0 && inRect(p, BTN_COVER_ZERO)){
       reach = 0; startLvl = 0;
       saveSet('escape_reach', '0');
       buildLevel(0); state = 'play'; anStart(0); toastT = 3.8; tone('ui_start', 520, 780, 0.12, 'sine', 0.24); return;
@@ -3144,11 +3248,15 @@ function updateGuard(g, dt){
 
 function update(dt){
   AD.tick(dt);                        /* 广告播放推进；接了真 SDK 时这里是空转 */
+  if(ROTATE) return;                  /* 1.9.12.2（QA D02）：横屏只提示转屏，整局停表 */
   if(state !== 'play'){ T += dt; stateT += dt; return; }
 
   if(toastT > 0) toastT -= dt;
+  if(msgT > 0) msgT -= dt;
   if(toastT > 2.0) return;   /* 关卡开场卡期间暂停，让玩家读完再动 */
   T += dt;                   /* 1.8.1 P1：开场卡期间时间也停住，转灯不再白转 1.8 秒 */
+  /* 1.9.12.2（QA D03）：每日挑战成绩在开场卡彻底收起之后才开始计 */
+  if(DAILY.on && toastT <= 0) DAILY.el += dt;
 
   /* 预演/留灯窗口：只在解冻之后走表（B5） */
   if(ecoWinT < ECO_WINDOW + ECO_FADE) ecoWinT += dt;
@@ -3300,16 +3408,22 @@ function update(dt){
       if(navigator.vibrate) navigator.vibrate(60);
       return;
     }
-    state = 'caught'; stateT = 0;
     stat.deaths++;
-    AN.track('lv_fail', { lv: levelIdx + 1, t: anElapsed(), rs: 'caught' });
     if(!anTut3 && levelIdx < ECO.teachL){ anTut3 = true; AN.track('tut_step', { step: 3, done: 1 }); }
     releaseInput();
     hbT = 99; sirenT = 99; stepAcc = 0;   /* 被抓瞬间掐掉心跳和警报，只留这一声 */
     sfxCaught();
     if(navigator.vibrate) navigator.vibrate(60);
-    /* 留灯：本关买过、还没用过，被抓后直接从灯位复活（不播广告、不占广告限次） */
-    if(lamp && !lampUsed){ lampUsed = true; doLampRespawn(); return; }
+    /* 留灯：本关买过、还没用过，被抓后直接从灯位复活（不播广告、不占广告限次）。
+       1.9.12.2（QA D11）：这一步必须排在 state='caught' 之前——以前先切成被抓页再拉回来，
+       就算复活生效，玩家也先看到一帧「被发现了」，看起来就是没复活。 */
+    if(lamp && !lampUsed){
+      lampUsed = true;
+      AN.track('lv_fail', { lv: levelIdx + 1, t: anElapsed(), rs: 'lamp' });
+      doLampRespawn(); return;
+    }
+    state = 'caught'; stateT = 0;
+    AN.track('lv_fail', { lv: levelIdx + 1, t: anElapsed(), rs: 'caught' });
     return;
   }
 
@@ -4002,7 +4116,7 @@ function drawHUD(){
     ctx.fillStyle = 'rgba(78,205,196,0.95)';
     ctx.font = F('600 12px -apple-system,"PingFang SC",sans-serif');
     ctx.textAlign = 'right';
-    ctx.fillText('今夜 ' + (T - DAILY.t0).toFixed(1) + 's', 21 + FIELD.w, 114);
+    ctx.fillText('今夜 ' + DAILY.el.toFixed(1) + 's', 21 + FIELD.w, 114);
     ctx.textAlign = 'left';
   }
   if((DAILY.on || !(state === 'play' && ecoWinT <= ECO_WINDOW + ECO_FADE)) && !hudHideName){
@@ -4295,6 +4409,65 @@ function drawChapterCard(){
   ctx.restore();
 }
 
+/* 1.9.12.2（QA D02）：手机横屏提示。
+   横屏时纵向只剩 375，五个 HUD 键按 44 CSS 反算要 100 逻辑高，会被顶到 y=-16、
+   返回和留灯还叠在一起——与其硬排一个点不到的版，不如请玩家转回竖屏。 */
+function drawRotate(){
+  ctx.fillStyle = 'rgba(6,9,18,0.97)';
+  ctx.fillRect(-VIEW_X, -VIEW_Y, W + VIEW_X * 2, H + VIEW_Y + VIEW_B);
+  ctx.textAlign = 'center';
+
+  /* 一个竖起来的手机 + 一圈回转箭头，纯几何，不依赖图片 */
+  var cx = W / 2, cy = H / 2 - 70;
+  roundRect(ctx, cx - 20, cy - 34, 40, 68, 8);
+  ctx.strokeStyle = 'rgba(78,205,196,0.85)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(cx, cy - 24, 3, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(78,205,196,0.85)';
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(cx, cy, 54, -2.5, 0.9);
+  ctx.strokeStyle = 'rgba(255,209,102,0.85)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  ctx.fillStyle = C.text;
+  ctx.font = F('700 18px -apple-system,BlinkMacSystemFont,"PingFang SC",sans-serif');
+  ctx.fillText('请把手机转回竖屏', cx, cy + 124);
+  ctx.fillStyle = C.dim;
+  ctx.font = F('400 13px -apple-system,"PingFang SC",sans-serif');
+  ctx.fillText('竖屏下场地和按键才完整，转回来自动继续', cx, cy + 156);
+  ctx.textAlign = 'left';
+}
+
+/* 1.9.12.2：关内一次性小提示（留灯点亮 / 灯芯不足 / 预演时长）。
+   落在 HUD（y≤88）和场地上沿（y=120）之间那一条，不压按键也不挡走位。 */
+function drawMsg(){
+  if(msgT <= 0 || !msgText) return;
+  if(state !== 'play' && state !== 'caught') return;
+  var a = clamp(Math.min((1.9 - msgT) / 0.18, msgT / 0.35), 0, 1);
+  if(a <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = a;
+  ctx.font = F('600 12px -apple-system,"PingFang SC",sans-serif');
+  var w = Math.min(W - 24, ctx.measureText(msgText).width + 28);
+  /* 1.9.12.2：提示条放在场地正中，别压住顶部灯芯计数与左下玩家 */
+  var bh = 28, x = (W - w) / 2, y = Math.round(FIELD.y + FIELD.h / 2) - bh / 2;
+  roundRect(ctx, x, y, w, bh, 14);
+  ctx.fillStyle = 'rgba(8,12,24,0.86)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.16)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = 'rgba(232,237,247,0.95)';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillText(msgText, W / 2, y + bh / 2 + 1);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.restore();
+}
+
 function drawMainButton(label, r){
   r = r || BTN_MAIN;
   roundRect(ctx, r.x, r.y, r.w, r.h, 14);
@@ -4501,22 +4674,35 @@ function drawOverlay(){
     ctx.fillText(UI.tagExit, W/2 + 100, 542);
 
     drawMainButton(startLvl > 0 ? ('继续 · 第 ' + (startLvl + 1) + ' 关') : '开始');
-
-    /* 1.9.12：每日挑战入口「今夜的灯」，主线通过第 15 关后才出现 */
-    if(DAILY.unlocked()){
-      drawSubButton('今夜的灯', BTN_DL_ENTRY);
-    } else {
-      ctx.fillStyle = 'rgba(133,147,176,0.7)';
-      ctx.font = F('400 12px -apple-system,"PingFang SC",sans-serif');
-      ctx.fillText('今夜的灯 · 通过第 15 关后开放', W/2, 702);
-    }
+    /* 1.9.12.2（QA D01）：drawMainButton / drawSubButton 收尾都会把 textAlign 改回 left，
+       而封面的字是按 W/2 居中算的——不补这一行，底部那几行就从屏幕中线往右排、窄屏直接被裁。 */
+    ctx.textAlign = 'center';
 
     ctx.fillStyle = 'rgba(133,147,176,0.7)';
     ctx.font = F('400 12px -apple-system,"PingFang SC",sans-serif');
     ctx.fillText('共 ' + LEVELS.length + ' 关 · 灯芯 ' + wicks, W/2, 646);
-    if(startLvl > 0){
-      ctx.fillStyle = 'rgba(133,147,176,0.95)';
-      ctx.fillText('从第 1 关重来', W/2, 678);
+
+    /* 1.9.12.2（QA D10）：「从第 1 关重来」以前是纯文字，看着像一句说明；
+       现在跟「今夜的灯」用同一套描边键，热区也换成这个键的真实矩形。 */
+    if(startLvl > 0) drawSubButton('从第 1 关重来', BTN_COVER_ZERO);
+    ctx.textAlign = 'center';
+
+    /* 1.9.12：每日挑战入口「今夜的灯」，主线通过第 15 关后才出现 */
+    var hintY = startLvl > 0 ? (BTN_COVER_ZERO.y + BTN_COVER_ZERO.h + 22) : 702;
+    if(DAILY.unlocked()){
+      drawSubButton('今夜的灯', BTN_DL_ENTRY);
+      ctx.textAlign = 'center';
+    } else {
+      ctx.fillStyle = 'rgba(133,147,176,0.7)';
+      ctx.font = F('400 12px -apple-system,"PingFang SC",sans-serif');
+      ctx.fillText(COMPACT ? '今夜的灯 · 15 关后开放' : '今夜的灯 · 通过第 15 关后开放', W/2, hintY);
+    }
+
+    /* 1.9.12.2（QA D09）：桌面宽屏两侧全是空底时，给一句更合适的玩法提示 */
+    if(WIDE_SCREEN){
+      ctx.fillStyle = 'rgba(133,147,176,0.55)';
+      ctx.font = F('400 12px -apple-system,"PingFang SC",sans-serif');
+      ctx.fillText('手机竖屏游玩，画面更完整', W/2, 800);
     }
 
   } else if(state === 'daily'){
@@ -4537,7 +4723,7 @@ function drawOverlay(){
     var dlBest = DAILY.data.best;
     ctx.fillStyle = dlBest ? '#FFD166' : C.dim;
     ctx.font = F('700 15px -apple-system,"PingFang SC",sans-serif');
-    ctx.fillText(dlBest ? ('今日最好 · ' + dlBest.toFixed(2) + ' 秒') : '今日最好 · 还没跑完', W/2, 324);
+    ctx.fillText(dlBest ? ('今日最好 · ' + dlBest.toFixed(2) + ' 秒') : '今日最好 · 暂无成绩', W/2, 324);
 
     ctx.fillStyle = C.dim;
     ctx.font = F('400 13px -apple-system,"PingFang SC",sans-serif');
@@ -4645,8 +4831,10 @@ function draw(){
   drawJoystick();
   if(state !== 'intro' && state !== 'splash' && state !== 'daily') drawHUD();
   if(state === 'play'){ drawRock(); drawEcoButtons(); drawRockKey(); }
+  drawMsg();                   /* 1.9.12.2：关内小提示，压在开场卡之下、广告页之上 */
   if(state !== 'play') drawOverlay();
   else drawChapterCard();
+  if(ROTATE) drawRotate();     /* 1.9.12.2（QA D02）：手机横屏只留转屏提示 */
   if(AD.busy) drawAdPanel();   /* 广告播放页盖在一切之上 */
 }
 
@@ -4660,6 +4848,10 @@ function loop(ts){
   /* 1.9.5：一帧里 update/draw 抛异常不许把整局冻死——异常只记第一次，下一帧照常跑，
      帧循环永远续上。1.9.4 就是 drawField 抛一次 addColorStop 错误后 requestAnimationFrame
      没再排上，画面停在黑屏，审核判「无法操作」。 */
+  /* 1.9.12.2（QA D08）：进关就压一条历史记录，网页版按后退是「回封面」而不是整页离开 */
+  if(state === 'play' && !histArmed){
+    try { history.pushState({ yese: 1 }, ''); histArmed = true; } catch(e){ histArmed = true; }
+  }
   try {
     update(dt);
     draw();
@@ -4672,6 +4864,19 @@ function loop(ts){
 
 fit();
 window.addEventListener('resize', fit);
+
+/* 1.9.12.2（QA D08）：网页版的浏览器后退 / 手机右滑，以前是整页卸载、这一局的走位全丢。
+   现在游戏内多压一条历史记录，后退先落在封面上（进度和灯芯都还在存档里）。 */
+var histArmed = false;
+window.addEventListener('popstate', function(){
+  histArmed = false;
+  if(state === 'play' || state === 'caught' || state === 'win' || state === 'daily'){
+    if(state === 'daily') DAILY.on = false;
+    startLvl = clamp(levelIdx, 0, LEVELS.length - 1);
+    state = 'intro'; stateT = 0; toastT = 0; msgT = 0;
+    releaseInput();
+  }
+});
 
 /* ---------- 转发 / 分享到朋友圈（1.9.8） ----------
    小游戏和微信小程序不一样：右上角「⋯」里的「转发」默认不显示，必须小游戏自己调用

@@ -1638,7 +1638,7 @@ var susp = 0;
 var vigil = 1;         /* 本关警觉速度倍率，越高涨条越快 */
 
 /* ---------- 统计（本地，只给引擎内的判定用；1.9.2 起不采集、不上报任何事件） ---------- */
-var VER = '1.9.12.2';   /* 2026-12-26 QA 试玩 P1/P2/P3 修复 */
+var VER = '1.9.12.3';   /* 2026-12-29 上线版复测 P3 N01：灯芯不足提示被开局卡压住（提示条改画在卡后、卡在时让到卡上沿之上） */
 var stat = { lvl: -1, t0: 0, deaths: 0 };
 function levelEnter(idx){
   if(stat.lvl !== idx){
@@ -4449,12 +4449,17 @@ function drawMsg(){
   if(state !== 'play' && state !== 'caught') return;
   var a = clamp(Math.min((1.9 - msgT) / 0.18, msgT / 0.35), 0, 1);
   if(a <= 0) return;
+  /* 1.9.12.3 · QA N01：「灯芯不足」在开场卡还没收起时被卡片压住。
+     卡片在时把提示条让到卡片上沿之外，画序也挪到卡片之后（见 draw()）。 */
+  var cardUp = (state === 'play' && toastT > 0);
+  var cardTop = cardUp ? cardLayout(msgText).cy : 0;
   ctx.save();
   ctx.globalAlpha = a;
   ctx.font = F('600 12px -apple-system,"PingFang SC",sans-serif');
   var w = Math.min(W - 24, ctx.measureText(msgText).width + 28);
   /* 1.9.12.2：提示条放在场地正中，别压住顶部灯芯计数与左下玩家 */
   var bh = 28, x = (W - w) / 2, y = Math.round(FIELD.y + FIELD.h / 2) - bh / 2;
+  if(cardUp) y = Math.max(VIEW_Y + 6, Math.min(y, cardTop - bh - 12));
   roundRect(ctx, x, y, w, bh, 14);
   ctx.fillStyle = 'rgba(8,12,24,0.86)';
   ctx.fill();
@@ -4831,9 +4836,9 @@ function draw(){
   drawJoystick();
   if(state !== 'intro' && state !== 'splash' && state !== 'daily') drawHUD();
   if(state === 'play'){ drawRock(); drawEcoButtons(); drawRockKey(); }
-  drawMsg();                   /* 1.9.12.2：关内小提示，压在开场卡之下、广告页之上 */
   if(state !== 'play') drawOverlay();
   else drawChapterCard();
+  drawMsg();                   /* 1.9.12.3 · QA N01：提示条改画在开场卡之后，卡片在时自动让到卡片上方 */
   if(ROTATE) drawRotate();     /* 1.9.12.2（QA D02）：手机横屏只留转屏提示 */
   if(AD.busy) drawAdPanel();   /* 广告播放页盖在一切之上 */
 }
